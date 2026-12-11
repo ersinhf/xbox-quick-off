@@ -1,0 +1,30 @@
+[package]
+name = "xbox-quick-off"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Windows system tray app to quickly power off a Bluetooth Xbox Wireless Controller."
+
+[[bin]]
+name = "XboxQuickOff"
+path = "src/main.rs"
+
+[dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
