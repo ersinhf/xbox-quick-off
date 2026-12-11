@@ -7,10 +7,10 @@
 **Power off your Bluetooth Xbox Wireless Controller on Windows in seconds.**
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=flat-square&logo=windows11&logoColor=white" alt="" height="22" />
-  <img src="https://img.shields.io/badge/Built%20with-Rust-CE422B?style=flat-square&logo=rust&logoColor=white" alt="" height="22" />
-  <img src="https://img.shields.io/badge/Memory-~3.4%20MB%20RAM-16A34A?style=flat-square" alt="" height="22" />
-  <img src="https://img.shields.io/badge/Binary-~500%20KB-242428?style=flat-square" alt="" height="22" />
+  <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=flat-square&logo=windows11&logoColor=white" alt="" height="30" />
+  <img src="https://img.shields.io/badge/Built%20with-Rust-CE422B?style=flat-square&logo=rust&logoColor=white" alt="" height="30" />
+  <img src="https://img.shields.io/badge/Memory-~3.4%20MB%20RAM-16A34A?style=flat-square" alt="" height="30" />
+  <img src="https://img.shields.io/badge/Binary-~500%20KB-242428?style=flat-square" alt="" height="30" />
 </p>
 
 </div>
