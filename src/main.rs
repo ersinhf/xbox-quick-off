@@ -865,10 +865,8 @@ fn main() {
         }),
     };
 
-    let widget_hwnd = match create_taskbar_widget(Arc::clone(&state), widget_callbacks) {
-        Some(h) => h,
-        None => return,
-    };
+    let widget_hwnd =
+        create_taskbar_widget(Arc::clone(&state), widget_callbacks).unwrap_or_default();
 
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
 
