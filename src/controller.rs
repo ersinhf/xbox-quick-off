@@ -157,6 +157,7 @@ const CM_GETIDLIST_FILTER_PRESENT: u32 = 0x0000_0100;
 const CM_LOCATE_DEVNODE_NORMAL: u32 = 0x0000_0000;
 const CM_DRP_DEVICEDESC: u32 = 0x0000_0001;
 const CM_DRP_FRIENDLYNAME: u32 = 0x0000_000D;
+const CM_DRP_PHYSICAL_DEVICE_OBJECT_NAME: u32 = 0x0000_000F;
 const CM_DISABLE_UI_NOT_OK: u32 = 0x0000_0004;
 const DEVPROP_TYPE_BYTE: u32 = 0x0000_0003;
 const DEVPROP_TYPE_BOOLEAN: u32 = 0x0000_0011;
@@ -208,6 +209,8 @@ type CmGetDevNodePropertyWFn =
     unsafe extern "system" fn(u32, *const DevPropKey, *mut u32, *mut u8, *mut u32, u32) -> u32;
 type CmDisableDevNodeFn = unsafe extern "system" fn(u32, u32) -> u32;
 type CmEnableDevNodeFn = unsafe extern "system" fn(u32, u32) -> u32;
+type CmGetChildFn = unsafe extern "system" fn(*mut u32, u32, u32) -> u32;
+type CmGetSiblingFn = unsafe extern "system" fn(*mut u32, u32, u32) -> u32;
 
 pub struct CfgMgr {
     module: HModule,
@@ -220,6 +223,8 @@ pub struct CfgMgr {
     get_devnode_prop: Option<CmGetDevNodePropertyWFn>,
     disable_devnode: CmDisableDevNodeFn,
     enable_devnode: CmEnableDevNodeFn,
+    get_child: CmGetChildFn,
+    get_sibling: CmGetSiblingFn,
 }
 
 unsafe impl Send for CfgMgr {}
@@ -264,6 +269,8 @@ impl CfgMgr {
             get_devnode_prop,
             disable_devnode: load_fn!("CM_Disable_DevNode", CmDisableDevNodeFn),
             enable_devnode: load_fn!("CM_Enable_DevNode", CmEnableDevNodeFn),
+            get_child: load_fn!("CM_Get_Child", CmGetChildFn),
+            get_sibling: load_fn!("CM_Get_Sibling", CmGetSiblingFn),
         })
     }
 
@@ -413,6 +420,7 @@ impl CfgMgr {
     }
 
     fn find_xbox_bthle_dev(&self) -> Option<(u32, String)> {
+        let mut fallback: Option<(u32, String)> = None;
         for id in self.enum_ids("BTHLE") {
             if !id.to_ascii_uppercase().starts_with("BTHLE\\DEV_") {
                 continue;
@@ -426,11 +434,66 @@ impl CfgMgr {
                 continue;
             }
             let name = self.get_friendly_name(dev_inst);
-            if name.to_ascii_lowercase().contains("xbox") {
+            if !name.to_ascii_lowercase().contains("xbox") {
+                continue;
+            }
+            // Prefer the connected controller when several Xbox controllers are paired.
+            if self.is_dev_connected(dev_inst) {
                 return Some((dev_inst, id));
             }
+            if fallback.is_none() {
+                fallback = Some((dev_inst, id));
+            }
         }
-        None
+        fallback
+    }
+
+    fn is_dev_connected(&self, dev_inst: u32) -> bool {
+        let Some(get_prop) = self.get_devnode_prop else {
+            return false;
+        };
+        let mut prop_type: u32 = 0;
+        let mut val: u8 = 0;
+        let mut buf_size: u32 = 1;
+        let cr = unsafe {
+            get_prop(
+                dev_inst,
+                &DEVPKEY_DEVICE_IS_CONNECTED,
+                &mut prop_type,
+                &mut val,
+                &mut buf_size,
+                0,
+            )
+        };
+        cr == CR_SUCCESS && prop_type == DEVPROP_TYPE_BOOLEAN && val != 0
+    }
+
+    /// Kernel device object names (`\Device\000000xx`) of the Xbox controller's BLE device node
+    /// and all of its descendants (GATT services, HID gamepad, ...). Apps hold their handles on these.
+    fn xbox_device_object_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        let Some((root, _)) = self.find_xbox_bthle_dev() else {
+            return names;
+        };
+        let mut stack = vec![root];
+        while let Some(dev) = stack.pop() {
+            if let Some(n) = self.get_string_prop(dev, CM_DRP_PHYSICAL_DEVICE_OBJECT_NAME) {
+                names.push(n);
+            }
+            let mut child: u32 = 0;
+            if unsafe { (self.get_child)(&mut child, dev, 0) } != CR_SUCCESS {
+                continue;
+            }
+            loop {
+                stack.push(child);
+                let mut next: u32 = 0;
+                if unsafe { (self.get_sibling)(&mut next, child, 0) } != CR_SUCCESS {
+                    break;
+                }
+                child = next;
+            }
+        }
+        names
     }
 
     fn find_bt_adapter_dev(&self) -> Option<(u32, String)> {
@@ -446,37 +509,72 @@ impl CfgMgr {
         Some((p2, self.get_dev_id(p2)))
     }
 
+    fn disable_adapter(&self, dev_inst: u32) -> u32 {
+        unsafe { (self.disable_devnode)(dev_inst, CM_DISABLE_UI_NOT_OK) }
+    }
+
+    fn reenable_adapter(&self, dev_inst: u32) -> Result<(), String> {
+        let mut last_cr = CR_SUCCESS;
+        for _ in 0..4 {
+            last_cr = unsafe { (self.enable_devnode)(dev_inst, 0) };
+            if last_cr == CR_SUCCESS {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(250));
+        }
+        Err(format!("Failed to re-enable adapter (0x{last_cr:X})"))
+    }
+
+    fn wait_for_disconnect(&self, polls: usize) -> bool {
+        for _ in 0..polls {
+            thread::sleep(Duration::from_millis(250));
+            if self.is_xbox_bt_connected() == Some(false) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Powers the controller off by disabling the Bluetooth adapter: on PnP removal Windows ends
+    /// every link with "host powering off", which makes the Xbox controller shut itself down.
+    /// (Turning only the radio off, or yanking the USB port, makes it blink and reconnect instead.)
     pub fn power_off(&self, reenable_delay: Duration) -> Result<(), String> {
         let (dev_inst, _id) = self
             .find_bt_adapter_dev()
             .ok_or_else(|| "Bluetooth adapter not found.".to_string())?;
 
-        let cr = unsafe { (self.disable_devnode)(dev_inst, CM_DISABLE_UI_NOT_OK) };
+        let mut cr = self.disable_adapter(dev_inst);
         if cr == CR_ACCESS_DENIED {
             return Err("Administrator privileges required.".to_string());
         }
-
         if cr == CR_SUCCESS {
             thread::sleep(reenable_delay);
-            let cr_en = unsafe { (self.enable_devnode)(dev_inst, 0) };
-            if cr_en != CR_SUCCESS {
-                return Err(format!("Failed to re-enable adapter (0x{cr_en:X})"));
-            }
+            return self.reenable_adapter(dev_inst);
+        }
+
+        // CR_REMOVE_VETOED (0x17): sometimes the links are already torn down anyway.
+        if self.wait_for_disconnect(3) {
+            let _ = self.reenable_adapter(dev_inst);
             return Ok(());
         }
 
-        // Windows can return CR_REMOVE_VETOED (0x17) when another app/service vetoes full removal,
-        // even though the PnP query-remove teardown already cleanly powered off the Xbox controller.
-        // Wait briefly and check the live Bluetooth IsConnected state.
-        for _ in 0..8 {
-            thread::sleep(Duration::from_millis(250));
-            if self.is_xbox_bt_connected() == Some(false) {
-                let _ = unsafe { (self.enable_devnode)(dev_inst, 0) };
+        // Some app (e.g. Ubisoft Connect) keeps the controller's HID device open and ignores
+        // PnP query-remove, so it vetoes the removal. Close those handles and try again.
+        for _ in 0..3 {
+            let names = self.xbox_device_object_names();
+            crate::handles::close_device_handles(&names);
+            cr = self.disable_adapter(dev_inst);
+            if cr == CR_SUCCESS {
+                thread::sleep(reenable_delay);
+                return self.reenable_adapter(dev_inst);
+            }
+            if self.wait_for_disconnect(2) {
+                let _ = self.reenable_adapter(dev_inst);
                 return Ok(());
             }
         }
 
-        let _ = unsafe { (self.enable_devnode)(dev_inst, 0) };
+        let _ = self.reenable_adapter(dev_inst);
         Err(format!("Failed to power off (code: 0x{cr:X})"))
     }
 }

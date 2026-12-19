@@ -2,6 +2,7 @@
 
 mod config;
 mod controller;
+mod handles;
 mod icon;
 mod taskbar_widget;
 mod ui;
@@ -455,7 +456,7 @@ fn spawn_worker(
     tray_hwnd_raw: usize,
 ) {
     thread::spawn(move || {
-        let xinput = XInput::load().ok();
+        let mut xinput = XInput::load().ok();
         let cfgmgr = CfgMgr::load().ok();
         let mut detector = TriggerDetector::default();
         let mut last_connected: Option<bool> = None;
@@ -591,10 +592,16 @@ fn spawn_worker(
                     }
                 }
 
+                // Release xinput1_4.dll before disabling the BT adapter so our own process
+                // never holds an open HID handle that could veto PnP removal.
+                drop(xinput.take());
+
                 let res = match &cfgmgr {
                     Some(cm) => cm.power_off(Duration::from_millis(cfg.reenable_delay_ms)),
                     None => Err("Failed to load cfgmgr32.dll.".to_string()),
                 };
+
+                xinput = XInput::load().ok();
 
                 let (c_now, b_now) = cfgmgr
                     .as_ref()
@@ -610,6 +617,7 @@ fn spawn_worker(
                 last_connected = Some(now_connected);
                 last_battery = now_battery;
 
+                let failed = res.is_err();
                 {
                     let mut st = state.lock().unwrap();
                     st.busy = false;
@@ -623,6 +631,16 @@ fn spawn_worker(
                 }
                 detector.reset();
                 notify_ui(tray_hwnd_raw);
+                if failed {
+                    unsafe {
+                        let _ = PostMessageW(
+                            HWND(tray_hwnd_raw as *mut c_void),
+                            WM_SHOW_SETTINGS,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
+                }
 
                 thread::sleep(Duration::from_secs(2));
                 tick = 0;
